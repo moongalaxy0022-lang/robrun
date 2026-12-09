@@ -129,7 +129,7 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
-inline char      diag[200] = "idle";
+inline char      diag[260] = "idle";
 
 inline bool Alive() {
     if (!hProc) return false;
@@ -150,12 +150,14 @@ inline bool LooksLikeGame(const wchar_t* name) {
 inline bool MatchModule(const wchar_t* name) {
     char low[256]{};
     for (int i = 0; i < 255 && name[i]; ++i) low[i] = (char)towlower(name[i]);
-    return strstr(low, "gameassembly") != nullptr;
+    return strstr(low, "gameassembly") || strstr(low, "il2cpp");
 }
 
 inline void Note(const wchar_t* name) {
+    const wchar_t* slash = wcsrchr(name, L'\\');
+    const wchar_t* use = slash ? slash + 1 : name;
     char narrow[64]{};
-    for (int i = 0; i < 63 && name[i]; ++i) narrow[i] = name[i] < 128 ? (char)name[i] : '?';
+    for (int i = 0; i < 63 && use[i]; ++i) narrow[i] = use[i] < 128 ? (char)use[i] : '?';
     size_t len = strlen(diag);
     if (len < sizeof(diag) - 40) {
         strcat_s(diag, narrow);
@@ -163,23 +165,29 @@ inline void Note(const wchar_t* name) {
     }
 }
 
-// primary: ask psapi for the real module list
 inline uintptr_t FindModulePsapi(HANDLE h) {
     HMODULE mods[1024]{};
     DWORD needed = 0;
     if (!EnumProcessModulesEx(h, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) return 0;
+
     int n = (int)(needed / sizeof(HMODULE));
     if (n > 1024) n = 1024;
+
     for (int i = 0; i < n; ++i) {
         wchar_t name[MAX_PATH]{};
-        if (!GetModuleBaseNameW(h, mods[i], name, MAX_PATH)) continue;
-        if (i < 4) Note(name);
+        if (!GetModuleBaseNameW(h, mods[i], name, MAX_PATH) &&
+            !GetModuleFileNameExW(h, mods[i], name, MAX_PATH)) continue;
+        if (i < 12) Note(name);
         if (MatchModule(name)) return (uintptr_t)mods[i];
     }
+
+    char tail[16]{};
+    sprintf_s(tail, "#%d", n);
+    size_t len = strlen(diag);
+    if (len < sizeof(diag) - 20) strcat_s(diag, tail);
     return 0;
 }
 
-// backup: manual PEB walk
 inline uintptr_t FindModulePeb(HANDLE h) {
     using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
@@ -268,7 +276,10 @@ inline bool Attach() {
     CloseHandle(snap);
 
     if (!tried) { strcpy_s(diag, "no process"); return false; }
-    sprintf_s(diag, sizeof(diag), "%d/%d no gam [%s]", opened, tried, diag);
+
+    char tmp[260]{};
+    sprintf_s(tmp, sizeof(tmp), "%d/%d no gam [%s]", opened, tried, diag);
+    strcpy_s(diag, tmp);
     return false;
 }
 
