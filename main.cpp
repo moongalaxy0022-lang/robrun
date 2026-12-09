@@ -128,6 +128,7 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
+inline char      diag[64] = "idle";
 
 inline bool Alive() {
     if (!hProc) return false;
@@ -143,8 +144,13 @@ inline DWORD FindPid() {
     if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe{ sizeof(pe) };
     DWORD found = 0;
+    const wchar_t* names[] = { L"RobRun.exe", L"Rob Run.exe", L"ROB RUN.exe",
+                               L"RobRun-Win64-Shipping.exe", L"RobRun" };
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        if (!_wcsicmp(pe.szExeFile, L"RobRun.exe")) { found = pe.th32ProcessID; break; }
+        for (auto n : names) {
+            if (!_wcsicmp(pe.szExeFile, n)) { found = pe.th32ProcessID; break; }
+        }
+        if (found) break;
     }
     CloseHandle(snap);
     return found;
@@ -206,20 +212,28 @@ inline bool Attach() {
     Detach();
 
     pid = FindPid();
-    if (!pid) return false;
+    if (!pid) { strcpy_s(diag, "no process"); return false; }
+
+    const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION;
+    HANDLE h = nullptr;
 
     using NtOpen_t = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, void*);
     auto NtOpen = (NtOpen_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenProcess");
-    if (!NtOpen) return false;
-
-    OBJECT_ATTRIBUTES oa{ sizeof(oa) };
-    ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
-    HANDLE h = nullptr;
-    if (NtOpen(&h, PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) < 0) return false;
+    if (NtOpen) {
+        OBJECT_ATTRIBUTES oa{ sizeof(oa) };
+        ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
+        if (NtOpen(&h, access, &oa, &cid) < 0) h = nullptr;
+    }
+    if (!h) {
+        h = OpenProcess(access, FALSE, pid);
+        if (!h) { strcpy_s(diag, "open failed"); return false; }
+    }
 
     hProc = h;
     base = FindModuleBase(h, L"GameAssembly.dll");
-    if (!base) { Detach(); return false; }
+    if (!base) { strcpy_s(diag, "no module"); Detach(); return false; }
+
+    strcpy_s(diag, "ok");
     return true;
 }
 
@@ -620,8 +634,8 @@ static void DrawSlider(HDC dc, const Rect& r, const char* label, float v, const 
 static void DrawMenu(HDC dc) {
     RoundedRect(dc, MX, MY, MW, 470, 14, C_BG, C_EDGE);
     Text(dc, MX + 16, MY + 14, "ROBRUN", C_TXT, g_fontBig);
-    Text(dc, MX + 78, MY + 18, g_attached ? "live" : "waiting",
-         g_attached ? RGB(80, 220, 120) : C_DIM, g_font);
+    Text(dc, MX + 78, MY + 18, g_attached ? "live" : mem::diag,
+         g_attached ? RGB(80, 220, 120) : RGB(255, 150, 60), g_font);
 
     const char* tabs[] = { "ESP", "SETTINGS" };
     for (int i = 0; i < 2; ++i) {
