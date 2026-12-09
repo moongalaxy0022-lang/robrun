@@ -1,13 +1,15 @@
 #include <windows.h>
+#include <windowsx.h>
 #include <cmath>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <mutex>
 #include <atomic>
 #include <thread>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
-#include <sstream>
 
 #include "offsets.h"
 #include "mem.h"
@@ -19,10 +21,8 @@
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
 
-// ============================================================================
-//  RobRun external ESP - one file.
-//  INSERT = menu, END = quit. Borderless windowed.
-// ============================================================================
+using Vec3 = mem::Vec3;
+using Mx   = std::recursive_mutex;
 
 struct Config {
     bool  box = true, skel = true, name = true, hp = true, dist = true, armor = true;
@@ -32,7 +32,7 @@ struct Config {
 };
 
 static Config   g_cfg;
-static std::mutex g_cfgMx;
+static Mx       g_cfgMx;
 static std::atomic<bool> g_run{ true };
 static std::atomic<bool> g_menu{ true };
 static std::atomic<bool> g_attached{ false };
@@ -50,7 +50,6 @@ static const COLORREF C_TXT  = RGB(226, 226, 230);
 static const COLORREF C_DIM  = RGB(128, 128, 138);
 static const COLORREF C_ACC  = RGB(64, 140, 255);
 
-// ---------------------------------------------------------------- config ---
 static std::string CfgPath() {
     char p[MAX_PATH]{};
     GetEnvironmentVariableA("APPDATA", p, MAX_PATH);
@@ -60,7 +59,7 @@ static std::string CfgPath() {
 }
 
 static void SaveCfg() {
-    std::lock_guard<std::mutex> l(g_cfgMx);
+    std::lock_guard<Mx> l(g_cfgMx);
     std::ofstream f(CfgPath());
     f << "{\n\"box\":" << g_cfg.box << ",\n\"skel\":" << g_cfg.skel
       << ",\n\"name\":" << g_cfg.name << ",\n\"hp\":" << g_cfg.hp
@@ -80,7 +79,7 @@ static void LoadCfg() {
         size_t c = s.find(':', p);
         return c == std::string::npos ? -1.f : (float)atof(s.c_str() + c + 1);
     };
-    std::lock_guard<std::mutex> l(g_cfgMx);
+    std::lock_guard<Mx> l(g_cfgMx);
     if (num("box") >= 0) g_cfg.box = num("box") > 0.5f;
     if (num("skel") >= 0) g_cfg.skel = num("skel") > 0.5f;
     if (num("name") >= 0) g_cfg.name = num("name") > 0.5f;
@@ -93,10 +92,9 @@ static void LoadCfg() {
     if (num("recoil") >= 0) g_cfg.recoil = num("recoil");
 }
 
-// ---------------------------------------------------------------- math -----
-struct Vec3 { float x, y, z; };
 static Vec3 Sub(const Vec3& a, const Vec3& b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
 static float Dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static float Clamp01(float v) { return v < 0.f ? 0.f : v > 1.f ? 1.f : v; }
 
 static Vec3 g_camPos{}, g_camFwd{}, g_camRight{}, g_camUp{};
 static float g_fov = 70.f;
@@ -114,7 +112,6 @@ static bool WorldToScreen(const Vec3& w, float& sx, float& sy) {
     return sx > -200 && sy > -200 && sx < g_w + 200 && sy < g_h + 200;
 }
 
-// ---------------------------------------------------------------- entities -
 struct Ent {
     uintptr_t addr = 0;
     int   id = 0, role = 0, hp = 100, armor = 0;
@@ -136,7 +133,6 @@ static void Worker() {
         }
         g_attached = true;
 
-        // ---- camera ----
         g_haveCam = false;
         if (uintptr_t cls = mem::Ptr(mem::base + g_off.cmcore_ti)) {
             if (uintptr_t st = mem::Ptr(cls + g_off.il2_statics)) {
@@ -146,12 +142,13 @@ static void Worker() {
                             if (uintptr_t brain = mem::Ptr(items)) {
                                 if (uintptr_t cam = mem::Ptr(brain + g_off.brain_cam)) {
                                     mem::Read(cam + g_off.cam_fov, g_fov);
-                                    g_haveCam =
+                                    bool ok =
                                         mem::ReadVec3(cam + 0x10, g_camPos) &&
                                         mem::ReadVec3(cam + 0x3C, g_camFwd) &&
                                         mem::ReadVec3(cam + 0x48, g_camRight) &&
                                         mem::ReadVec3(cam + 0x54, g_camUp);
-                                    if (g_fov < 20 || g_fov > 140) g_fov = 70.f;
+                                    if (ok && g_fov > 20 && g_fov < 140) g_haveCam = true;
+                                    else g_fov = 70.f;
                                 }
                             }
                         }
@@ -204,9 +201,9 @@ static void Worker() {
                             }
                         }
 
-                        out.dist = sqrtf(Dot(Sub(out.pos, g_selfPos), Sub(out.pos, g_selfPos)));
+                        Vec3 d = Sub(out.pos, g_selfPos);
+                        out.dist = sqrtf(Dot(d, d));
 
-                        // nickname via slot table
                         uintptr_t slots = mem::Ptr(model + g_off.slots);
                         if (slots) {
                             uintptr_t se = mem::Ptr(slots + g_off.slot_ents);
@@ -234,22 +231,19 @@ static void Worker() {
     }
 }
 
-// ---------------------------------------------------------------- no recoil -
 static void RecoilTick() {
     static float accum = 0.f;
     bool fire = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     if (!g_attached || !fire || g_menu) { accum = 0.f; return; }
-    accum = min(accum + 0.35f, 4.f);
-    float s = g_cfg.recoil * accum;
+    accum += 0.35f;
+    if (accum > 4.f) accum = 4.f;
     INPUT in{};
     in.type = INPUT_MOUSE;
-    in.mi.dx = 0;
-    in.mi.dy = (LONG)lroundf(s);
+    in.mi.dy = (LONG)lroundf(g_cfg.recoil * accum);
     in.mi.dwFlags = MOUSEEVENTF_MOVE;
     SendInput(1, &in, sizeof(INPUT));
 }
 
-// ---------------------------------------------------------------- drawing --
 static void RoundedRect(HDC dc, int x, int y, int w, int h, int r, COLORREF fill, COLORREF edge) {
     HBRUSH b = CreateSolidBrush(fill);
     HPEN   p = CreatePen(PS_SOLID, 1, edge);
@@ -283,8 +277,7 @@ static void DrawESP(HDC dc) {
         if (!WorldToScreen(e.head, hx, hy)) continue;
 
         float t = 1.f - (e.dist / g_cfg.range);
-        float alpha = min(1.f, g_cfg.fade + t * (1.f - g_cfg.fade));
-        int  a = (int)(alpha * 255.f);
+        float alpha = Clamp01(g_cfg.fade + t * (1.f - g_cfg.fade));
         COLORREF col = RoleColor(e.role);
 
         float height = sy - hy;
@@ -337,7 +330,6 @@ static void DrawESP(HDC dc) {
     }
 }
 
-// ---------------------------------------------------------------- menu -----
 struct Rect { int x, y, w, h; bool In(int px, int py) const { return px >= x && py >= y && px < x + w && py < y + h; } };
 
 static int  g_tab = 0;
@@ -353,7 +345,8 @@ static void DrawToggle(HDC dc, const Rect& r, const char* label, bool on) {
     Rect pill{ r.x + r.w - 42, r.y + 3, 40, 22 };
     RoundedRect(dc, pill.x, pill.y, pill.w, pill.h, 11,
                 on ? C_ACC : RGB(48, 48, 54), on ? C_ACC : C_EDGE);
-    RoundedRect(dc, pill.x + (on ? 21 : 3), pill.y + 3, 16, 16, 8, RGB(240, 240, 244), RGB(240, 240, 244));
+    RoundedRect(dc, pill.x + (on ? 21 : 3), pill.y + 3, 16, 16, 8,
+                RGB(240, 240, 244), RGB(240, 240, 244));
 }
 
 static void DrawSlider(HDC dc, const Rect& r, const char* label, float v, const std::string& val) {
@@ -378,7 +371,7 @@ static void DrawSlider(HDC dc, const Rect& r, const char* label, float v, const 
 static void DrawMenu(HDC dc) {
     RoundedRect(dc, MX, MY, MW, 470, 14, C_BG, C_EDGE);
     Text(dc, MX + 16, MY + 14, "ROBRUN", C_TXT, g_fontBig);
-    Text(dc, MX + 16 + 62, MY + 18, g_attached ? "live" : "waiting",
+    Text(dc, MX + 78, MY + 18, g_attached ? "live" : "waiting",
          g_attached ? RGB(80, 220, 120) : C_DIM, g_font);
 
     const char* tabs[] = { "ESP", "SETTINGS" };
@@ -413,14 +406,13 @@ static void DrawMenu(HDC dc) {
     Text(dc, MX + 16, MY + 440, fps, C_DIM, g_font);
 }
 
-// ---------------------------------------------------------------- input ----
 static void Click(int x, int y, bool down) {
     if (!down) { g_drag = -1; return; }
     for (int i = 0; i < 2; ++i) {
         Rect r{ MX + 16 + i * 92, MY + 46, 88, 26 };
         if (r.In(x, y)) { g_tab = i; return; }
     }
-    std::lock_guard<std::mutex> l(g_cfgMx);
+    std::lock_guard<Mx> l(g_cfgMx);
     if (g_tab == 0) {
         for (int i = 0; i < 6; ++i) {
             if (RowRect(i).In(x, y)) {
@@ -441,15 +433,13 @@ static void Click(int x, int y, bool down) {
 
 static void Drag(int x) {
     if (g_drag < 0) return;
-    std::lock_guard<std::mutex> l(g_cfgMx);
-    float v = (float)(x - (MX + 16)) / (float)(MW - 32);
-    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    std::lock_guard<Mx> l(g_cfgMx);
+    float v = Clamp01((float)(x - (MX + 16)) / (float)(MW - 32));
     if (g_drag == 6) g_cfg.range = 100.f + v * 500.f;
     else if (g_drag == 7) g_cfg.fade = v;
     else if (g_drag == 1) g_cfg.recoil = v;
 }
 
-// ---------------------------------------------------------------- window ---
 static void Render() {
     if (!g_memDC) return;
     HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
@@ -476,14 +466,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_HOTKEY:
         if (w == 1) {
-            bool open = !g_menu;
+            bool open = !g_menu.load();
             g_menu = open;
             SetClickThrough(!open);
             SetForegroundWindow(h);
+        } else if (w == 2) {
+            g_run = false;
         }
-        if (w == 2) { g_run = false; }
         return 0;
-    case WM_MOUSEMOVE: Drag(GET_X_LPARAM(l)); return 0;
+    case WM_MOUSEMOVE:   Drag(GET_X_LPARAM(l)); return 0;
     case WM_LBUTTONDOWN: Click(GET_X_LPARAM(l), GET_Y_LPARAM(l), true); return 0;
     case WM_LBUTTONUP:   Click(GET_X_LPARAM(l), GET_Y_LPARAM(l), false); return 0;
     case WM_DESTROY: g_run = false; PostQuitMessage(0); return 0;
