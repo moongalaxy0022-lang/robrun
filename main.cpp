@@ -1,3 +1,6 @@
+#include <string.h>
+#include <wchar.h>
+#include <iterator>
 #include <windows.h>
 #include <windowsx.h>
 #include <winternl.h>
