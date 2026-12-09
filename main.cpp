@@ -199,6 +199,8 @@ inline void Detach() {
     base = 0;
 }
 
+struct ClientId { HANDLE proc; HANDLE thread; };
+
 inline bool Attach() {
     if (hProc && Alive()) return true;
     Detach();
@@ -206,12 +208,12 @@ inline bool Attach() {
     pid = FindPid();
     if (!pid) return false;
 
-    using NtOpen_t = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
+    using NtOpen_t = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, void*);
     auto NtOpen = (NtOpen_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenProcess");
     if (!NtOpen) return false;
 
     OBJECT_ATTRIBUTES oa{ sizeof(oa) };
-    CLIENT_ID cid{ (HANDLE)(uintptr_t)pid, nullptr };
+    ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
     HANDLE h = nullptr;
     if (NtOpen(&h, PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) < 0) return false;
 
@@ -526,9 +528,6 @@ static void DrawESP(HDC dc) {
         if (!WorldToScreen(e.pos, sx, sy)) continue;
         if (!WorldToScreen(e.head, hx, hy)) continue;
 
-        float t = 1.f - (e.dist / g_cfg.range);
-        float alpha = Clamp01(g_cfg.fade + t * (1.f - g_cfg.fade));
-        (void)alpha;
         COLORREF col = RoleColor(e.role);
 
         float height = sy - hy;
