@@ -5,6 +5,7 @@
 #include <windowsx.h>
 #include <winternl.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include <cmath>
 #include <chrono>
 #include <string>
@@ -128,8 +129,7 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
-inline char      diag[160] = "idle";
-inline char      firstMod[64] = "";
+inline char      diag[200] = "idle";
 
 inline bool Alive() {
     if (!hProc) return false;
@@ -140,19 +140,50 @@ inline bool Alive() {
 
 inline bool Plausible(uintptr_t p) { return p > 0x10000 && p < 0x7FFFFFFFFFFFULL; }
 
-// does the exe name look like the game?
 inline bool LooksLikeGame(const wchar_t* name) {
     char low[128]{};
-    for (int i = 0; i < 127 && name[i]; ++i)
-        low[i] = (char)towlower(name[i]);
+    for (int i = 0; i < 127 && name[i]; ++i) low[i] = (char)towlower(name[i]);
     return strstr(low, "robrun") || strstr(low, "rob run") ||
            strstr(low, "rob_run") || strstr(low, "rob-run");
 }
 
-inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
+inline bool MatchModule(const wchar_t* name) {
+    char low[256]{};
+    for (int i = 0; i < 255 && name[i]; ++i) low[i] = (char)towlower(name[i]);
+    return strstr(low, "gameassembly") != nullptr;
+}
+
+inline void Note(const wchar_t* name) {
+    char narrow[64]{};
+    for (int i = 0; i < 63 && name[i]; ++i) narrow[i] = name[i] < 128 ? (char)name[i] : '?';
+    size_t len = strlen(diag);
+    if (len < sizeof(diag) - 40) {
+        strcat_s(diag, narrow);
+        strcat_s(diag, "|");
+    }
+}
+
+// primary: ask psapi for the real module list
+inline uintptr_t FindModulePsapi(HANDLE h) {
+    HMODULE mods[1024]{};
+    DWORD needed = 0;
+    if (!EnumProcessModulesEx(h, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) return 0;
+    int n = (int)(needed / sizeof(HMODULE));
+    if (n > 1024) n = 1024;
+    for (int i = 0; i < n; ++i) {
+        wchar_t name[MAX_PATH]{};
+        if (!GetModuleBaseNameW(h, mods[i], name, MAX_PATH)) continue;
+        if (i < 4) Note(name);
+        if (MatchModule(name)) return (uintptr_t)mods[i];
+    }
+    return 0;
+}
+
+// backup: manual PEB walk
+inline uintptr_t FindModulePeb(HANDLE h) {
     using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
-    if (!NtQIP) { strcpy_s(diag, "no ntqip"); return 0; }
+    if (!NtQIP) return 0;
 
     PROCESS_BASIC_INFORMATION pbi{};
     if (NtQIP(h, 0, &pbi, sizeof(pbi), nullptr) < 0) return 0;
@@ -170,30 +201,27 @@ inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
 
     uintptr_t link = (uintptr_t)head.Flink;
     for (int i = 0; i < 512 && Plausible(link) && link != listHead; ++i) {
+        uintptr_t next = 0;
+        if (!ReadProcessMemory(h, (void*)link, &next, sizeof(next), nullptr)) break;
+
         uintptr_t entry = link - 0x10;
         uintptr_t dllBase = 0;
         USHORT    nameLen = 0;
         uintptr_t nameBuf = 0;
 
-        if (!ReadProcessMemory(h, (void*)(entry + 0x30), &dllBase, sizeof(dllBase), nullptr)) break;
-        if (!ReadProcessMemory(h, (void*)(entry + 0x58), &nameLen, sizeof(nameLen), nullptr)) break;
-        if (!ReadProcessMemory(h, (void*)(entry + 0x60), &nameBuf, sizeof(nameBuf), nullptr)) break;
+        bool ok = ReadProcessMemory(h, (void*)(entry + 0x30), &dllBase, sizeof(dllBase), nullptr) &&
+                  ReadProcessMemory(h, (void*)(entry + 0x58), &nameLen, sizeof(nameLen), nullptr) &&
+                  ReadProcessMemory(h, (void*)(entry + 0x60), &nameBuf, sizeof(nameBuf), nullptr);
 
-        if (nameLen && nameLen < 0x200 && Plausible(nameBuf)) {
+        if (ok && nameLen && nameLen < 0x200 && Plausible(nameBuf)) {
             wchar_t buf[256]{};
             size_t  chars = nameLen / sizeof(wchar_t);
             if (chars > 255) chars = 255;
             if (ReadProcessMemory(h, (void*)nameBuf, buf, chars * sizeof(wchar_t), nullptr)) {
-                if (i == 0) {
-                    char narrow[64]{};
-                    for (int k = 0; k < 63 && buf[k]; ++k)
-                        narrow[k] = buf[k] < 128 ? (char)buf[k] : '?';
-                    strcpy_s(firstMod, narrow);
-                }
-                if (!_wcsicmp(buf, want)) return dllBase;
+                if (MatchModule(buf)) return dllBase;
             }
         }
-        if (!ReadProcessMemory(h, (void*)link, &link, sizeof(link), nullptr)) break;
+        link = next;
     }
     return 0;
 }
@@ -211,20 +239,22 @@ inline bool Attach() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) { strcpy_s(diag, "no snapshot"); return false; }
 
-    const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION;
+    const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
     PROCESSENTRY32W pe{ sizeof(pe) };
     int tried = 0, opened = 0;
-    firstMod[0] = 0;
+    diag[0] = 0;
 
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
         if (!LooksLikeGame(pe.szExeFile)) continue;
         ++tried;
 
         HANDLE h = OpenProcess(access, FALSE, pe.th32ProcessID);
+        if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
         if (!h) continue;
         ++opened;
 
-        uintptr_t b = FindModuleBase(h, L"GameAssembly.dll");
+        uintptr_t b = FindModulePsapi(h);
+        if (!b) b = FindModulePeb(h);
         if (b) {
             hProc = h;
             pid   = pe.th32ProcessID;
@@ -237,7 +267,8 @@ inline bool Attach() {
     }
     CloseHandle(snap);
 
-    sprintf_s(diag, "no module %d/%d [%s]", opened, tried, firstMod);
+    if (!tried) { strcpy_s(diag, "no process"); return false; }
+    sprintf_s(diag, sizeof(diag), "%d/%d no gam [%s]", opened, tried, diag);
     return false;
 }
 
