@@ -18,7 +18,16 @@ jobs:
         shell: cmd
         run: |
           if not exist out mkdir out
-         cl /nologo /std:c++20 /O2 /MT /EHsc /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX main.cpp /Fe:out\RobRun.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup user32.lib gdi32.lib wininet.lib urlmon.lib psapi.lib shell32.lib
+          cl /nologo /std:c++20 /O2 /MT /EHsc /DNDEBUG /DWIN32_LEAN_AND_MEAN /DNOMINMAX main.cpp /Fe:out\RobRun.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup user32.lib gdi32.lib wininet.lib urlmon.lib psapi.lib shell32.lib > out\log.txt 2>&1
+          set RC=%ERRORLEVEL%
+          type out\log.txt
+          if not "%RC%"=="0" (
+            echo ### errors >> %GITHUB_STEP_SUMMARY%
+            echo ``` >> %GITHUB_STEP_SUMMARY%
+            findstr /C:"error C" /C:"error LNK" /C:"fatal error" out\log.txt >> %GITHUB_STEP_SUMMARY%
+            echo ``` >> %GITHUB_STEP_SUMMARY%
+            exit /b 1
+          )
 
       - uses: actions/upload-artifact@v4
         with:
