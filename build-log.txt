@@ -1,0 +1,3 @@
+main.cpp
+main.cpp(209): error C2061: syntax error: identifier 'PCLIENT_ID'
+main.cpp(216): error C2197: 'NTSTATUS (__cdecl *)(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES)': too many arguments for call
