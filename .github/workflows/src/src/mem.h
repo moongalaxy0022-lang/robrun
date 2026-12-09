@@ -5,14 +5,6 @@
 #include <string>
 #include <cstdint>
 
-// ============================================================================
-//  mem.h - attaching to the game and reading it without crashing it.
-//
-//  Narrow access mask: we only ask for read + limited query, never write.
-//  Module base comes from a PEB walk so no window handles are involved and
-//  nothing is injected into the game.
-// ============================================================================
-
 namespace mem {
 
 inline HANDLE    hProc = nullptr;
@@ -30,8 +22,6 @@ inline bool Plausible(uintptr_t p) {
     return p > 0x10000 && p < 0x7FFFFFFFFFFFULL;
 }
 
-// ---- process ---------------------------------------------------------------
-
 inline DWORD FindPid() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
@@ -44,8 +34,6 @@ inline DWORD FindPid() {
     return found;
 }
 
-// ---- module ----------------------------------------------------------------
-
 inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
     using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
@@ -53,8 +41,7 @@ inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
     if (!NtQIP) return 0;
 
     PROCESS_BASIC_INFORMATION pbi{};
-    if (NtQIP(h, 0 /*ProcessBasicInformation*/, &pbi, sizeof(pbi), nullptr) < 0)
-        return 0;
+    if (NtQIP(h, 0, &pbi, sizeof(pbi), nullptr) < 0) return 0;
 
     uintptr_t peb = (uintptr_t)pbi.PebBaseAddress;
     if (!Plausible(peb)) return 0;
@@ -63,12 +50,14 @@ inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
     if (!ReadProcessMemory(h, (void*)(peb + 0x18), &ldr, sizeof(ldr), nullptr)) return 0;
     if (!Plausible(ldr)) return 0;
 
+    // PEB_LDR_DATA.InMemoryOrderModuleList sits at +0x20
+    uintptr_t listHead = ldr + 0x20;
     LIST_ENTRY head{};
-    if (!ReadProcessMemory(h, (void*)ldr, &head, sizeof(head), nullptr)) return 0;
+    if (!ReadProcessMemory(h, (void*)listHead, &head, sizeof(head), nullptr)) return 0;
 
     uintptr_t link = (uintptr_t)head.Flink;
-    for (int i = 0; i < 512 && Plausible(link) && link != ldr; ++i) {
-        uintptr_t entry = link - 0x10;          // InMemoryOrderLinks sits at +0x10
+    for (int i = 0; i < 512 && Plausible(link) && link != listHead; ++i) {
+        uintptr_t entry = link - 0x10;
         uintptr_t dllBase = 0;
         USHORT    nameLen = 0;
         uintptr_t nameBuf = 0;
@@ -92,8 +81,6 @@ inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
     }
     return 0;
 }
-
-// ---- attach / detach -------------------------------------------------------
 
 inline bool Attach() {
     if (hProc && Alive()) return true;
@@ -124,8 +111,6 @@ inline void Detach() {
     base = 0;
 }
 
-// ---- reads -----------------------------------------------------------------
-
 inline bool ReadBuf(uintptr_t addr, void* out, size_t n) {
     if (!hProc || !Plausible(addr)) return false;
     SIZE_T got = 0;
@@ -144,7 +129,6 @@ struct Vec3 { float x, y, z; };
 
 inline bool ReadVec3(uintptr_t addr, Vec3& v) { return Read(addr, v); }
 
-// C# System.String -> narrow ascii, best effort
 inline std::string ReadStr(uintptr_t addr, size_t max = 40) {
     std::string out;
     int len = 0;
