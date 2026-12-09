@@ -128,7 +128,8 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
-inline char      diag[64] = "idle";
+inline char      diag[160] = "idle";
+inline char      firstMod[64] = "";
 
 inline bool Alive() {
     if (!hProc) return false;
@@ -139,27 +140,19 @@ inline bool Alive() {
 
 inline bool Plausible(uintptr_t p) { return p > 0x10000 && p < 0x7FFFFFFFFFFFULL; }
 
-inline DWORD FindPid() {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe{ sizeof(pe) };
-    DWORD found = 0;
-    const wchar_t* names[] = { L"RobRun.exe", L"Rob Run.exe", L"ROB RUN.exe",
-                               L"RobRun-Win64-Shipping.exe", L"RobRun" };
-    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        for (auto n : names) {
-            if (!_wcsicmp(pe.szExeFile, n)) { found = pe.th32ProcessID; break; }
-        }
-        if (found) break;
-    }
-    CloseHandle(snap);
-    return found;
+// does the exe name look like the game?
+inline bool LooksLikeGame(const wchar_t* name) {
+    char low[128]{};
+    for (int i = 0; i < 127 && name[i]; ++i)
+        low[i] = (char)towlower(name[i]);
+    return strstr(low, "robrun") || strstr(low, "rob run") ||
+           strstr(low, "rob_run") || strstr(low, "rob-run");
 }
 
 inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
     using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
-    if (!NtQIP) return 0;
+    if (!NtQIP) { strcpy_s(diag, "no ntqip"); return 0; }
 
     PROCESS_BASIC_INFORMATION pbi{};
     if (NtQIP(h, 0, &pbi, sizeof(pbi), nullptr) < 0) return 0;
@@ -191,6 +184,12 @@ inline uintptr_t FindModuleBase(HANDLE h, const wchar_t* want) {
             size_t  chars = nameLen / sizeof(wchar_t);
             if (chars > 255) chars = 255;
             if (ReadProcessMemory(h, (void*)nameBuf, buf, chars * sizeof(wchar_t), nullptr)) {
+                if (i == 0) {
+                    char narrow[64]{};
+                    for (int k = 0; k < 63 && buf[k]; ++k)
+                        narrow[k] = buf[k] < 128 ? (char)buf[k] : '?';
+                    strcpy_s(firstMod, narrow);
+                }
                 if (!_wcsicmp(buf, want)) return dllBase;
             }
         }
@@ -205,36 +204,41 @@ inline void Detach() {
     base = 0;
 }
 
-struct ClientId { HANDLE proc; HANDLE thread; };
-
 inline bool Attach() {
     if (hProc && Alive()) return true;
     Detach();
 
-    pid = FindPid();
-    if (!pid) { strcpy_s(diag, "no process"); return false; }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { strcpy_s(diag, "no snapshot"); return false; }
 
     const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION;
-    HANDLE h = nullptr;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    int tried = 0, opened = 0;
+    firstMod[0] = 0;
 
-    using NtOpen_t = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, void*);
-    auto NtOpen = (NtOpen_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenProcess");
-    if (NtOpen) {
-        OBJECT_ATTRIBUTES oa{ sizeof(oa) };
-        ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
-        if (NtOpen(&h, access, &oa, &cid) < 0) h = nullptr;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (!LooksLikeGame(pe.szExeFile)) continue;
+        ++tried;
+
+        HANDLE h = OpenProcess(access, FALSE, pe.th32ProcessID);
+        if (!h) continue;
+        ++opened;
+
+        uintptr_t b = FindModuleBase(h, L"GameAssembly.dll");
+        if (b) {
+            hProc = h;
+            pid   = pe.th32ProcessID;
+            base  = b;
+            CloseHandle(snap);
+            strcpy_s(diag, "ok");
+            return true;
+        }
+        CloseHandle(h);
     }
-    if (!h) {
-        h = OpenProcess(access, FALSE, pid);
-        if (!h) { strcpy_s(diag, "open failed"); return false; }
-    }
+    CloseHandle(snap);
 
-    hProc = h;
-    base = FindModuleBase(h, L"GameAssembly.dll");
-    if (!base) { strcpy_s(diag, "no module"); Detach(); return false; }
-
-    strcpy_s(diag, "ok");
-    return true;
+    sprintf_s(diag, "no module %d/%d [%s]", opened, tried, firstMod);
+    return false;
 }
 
 inline bool ReadBuf(uintptr_t addr, void* out, size_t n) {
