@@ -140,26 +140,19 @@ inline bool Alive() {
 
 inline bool Plausible(uintptr_t p) { return p > 0x10000 && p < 0x7FFFFFFFFFFFULL; }
 
-inline bool LooksLikeGame(const wchar_t* name) {
-    char low[128]{};
-    for (int i = 0; i < 127 && name[i]; ++i) low[i] = (char)towlower(name[i]);
-    return strstr(low, "robrun") || strstr(low, "rob run") ||
-           strstr(low, "rob_run") || strstr(low, "rob-run");
-}
-
 inline bool MatchModule(const wchar_t* name) {
     char low[256]{};
     for (int i = 0; i < 255 && name[i]; ++i) low[i] = (char)towlower(name[i]);
-    return strstr(low, "gameassembly") || strstr(low, "il2cpp");
+    return strstr(low, "gameassembly") != nullptr;
 }
 
 inline void Note(const wchar_t* name) {
     const wchar_t* slash = wcsrchr(name, L'\\');
     const wchar_t* use = slash ? slash + 1 : name;
-    char narrow[64]{};
-    for (int i = 0; i < 63 && use[i]; ++i) narrow[i] = use[i] < 128 ? (char)use[i] : '?';
+    char narrow[48]{};
+    for (int i = 0; i < 47 && use[i]; ++i) narrow[i] = use[i] < 128 ? (char)use[i] : '?';
     size_t len = strlen(diag);
-    if (len < sizeof(diag) - 40) {
+    if (len < sizeof(diag) - 30) {
         strcat_s(diag, narrow);
         strcat_s(diag, "|");
     }
@@ -177,14 +170,8 @@ inline uintptr_t FindModulePsapi(HANDLE h) {
         wchar_t name[MAX_PATH]{};
         if (!GetModuleBaseNameW(h, mods[i], name, MAX_PATH) &&
             !GetModuleFileNameExW(h, mods[i], name, MAX_PATH)) continue;
-        if (i < 12) Note(name);
         if (MatchModule(name)) return (uintptr_t)mods[i];
     }
-
-    char tail[16]{};
-    sprintf_s(tail, "#%d", n);
-    size_t len = strlen(diag);
-    if (len < sizeof(diag) - 20) strcat_s(diag, tail);
     return 0;
 }
 
@@ -249,17 +236,27 @@ inline bool Attach() {
 
     const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
     PROCESSENTRY32W pe{ sizeof(pe) };
-    int tried = 0, opened = 0;
+    int scanned = 0, opened = 0;
     diag[0] = 0;
 
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        if (!LooksLikeGame(pe.szExeFile)) continue;
-        ++tried;
+        if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
+        if (++scanned > 500) break;
 
         HANDLE h = OpenProcess(access, FALSE, pe.th32ProcessID);
-        if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+                                FALSE, pe.th32ProcessID);
         if (!h) continue;
+
+        HMODULE probe[4]{};
+        DWORD needed = 0;
+        if (!EnumProcessModulesEx(h, probe, sizeof(probe), &needed, LIST_MODULES_ALL)) {
+            CloseHandle(h);
+            continue;
+        }
+
         ++opened;
+        if (opened <= 8) Note(pe.szExeFile);
 
         uintptr_t b = FindModulePsapi(h);
         if (!b) b = FindModulePeb(h);
@@ -275,10 +272,8 @@ inline bool Attach() {
     }
     CloseHandle(snap);
 
-    if (!tried) { strcpy_s(diag, "no process"); return false; }
-
-    char tmp[260]{};
-    sprintf_s(tmp, sizeof(tmp), "%d/%d no gam [%s]", opened, tried, diag);
+    char tmp[300]{};
+    sprintf_s(tmp, sizeof(tmp), "no gam %d/%d [%s]", opened, scanned, diag);
     strcpy_s(diag, tmp);
     return false;
 }
