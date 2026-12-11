@@ -129,7 +129,8 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
-inline char      diag[260] = "idle";
+inline char      diag[260] = "scanning";
+inline char      scanBuf[260] = "";
 
 inline bool Alive() {
     if (!hProc) return false;
@@ -151,10 +152,10 @@ inline void Note(const wchar_t* name) {
     const wchar_t* use = slash ? slash + 1 : name;
     char narrow[48]{};
     for (int i = 0; i < 47 && use[i]; ++i) narrow[i] = use[i] < 128 ? (char)use[i] : '?';
-    size_t len = strlen(diag);
-    if (len < sizeof(diag) - 30) {
-        strcat_s(diag, narrow);
-        strcat_s(diag, "|");
+    size_t len = strlen(scanBuf);
+    if (len < sizeof(scanBuf) - 30) {
+        strcat_s(scanBuf, narrow);
+        strcat_s(scanBuf, "|");
     }
 }
 
@@ -237,7 +238,7 @@ inline bool Attach() {
     const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
     PROCESSENTRY32W pe{ sizeof(pe) };
     int scanned = 0, opened = 0;
-    diag[0] = 0;
+    scanBuf[0] = 0;
 
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
         if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
@@ -246,17 +247,11 @@ inline bool Attach() {
         HANDLE h = OpenProcess(access, FALSE, pe.th32ProcessID);
         if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
                                 FALSE, pe.th32ProcessID);
+        if (!h) h = OpenProcess(PROCESS_VM_READ, FALSE, pe.th32ProcessID);
         if (!h) continue;
 
-        HMODULE probe[4]{};
-        DWORD needed = 0;
-        if (!EnumProcessModulesEx(h, probe, sizeof(probe), &needed, LIST_MODULES_ALL)) {
-            CloseHandle(h);
-            continue;
-        }
-
         ++opened;
-        if (opened <= 8) Note(pe.szExeFile);
+        if (opened <= 10) Note(pe.szExeFile);
 
         uintptr_t b = FindModulePsapi(h);
         if (!b) b = FindModulePeb(h);
@@ -272,9 +267,14 @@ inline bool Attach() {
     }
     CloseHandle(snap);
 
-    char tmp[300]{};
-    sprintf_s(tmp, sizeof(tmp), "no gam %d/%d [%s]", opened, scanned, diag);
-    strcpy_s(diag, tmp);
+    static DWORD last = 0;
+    DWORD now = GetTickCount();
+    if (!last || now - last > 4000) {
+        last = now;
+        char tmp[300]{};
+        sprintf_s(tmp, sizeof(tmp), "no gam %d/%d [%s]", opened, scanned, scanBuf);
+        strcpy_s(diag, tmp);
+    }
     return false;
 }
 
@@ -432,7 +432,7 @@ static void Worker() {
     while (g_run) {
         if (!mem::Attach()) {
             g_attached = false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
             continue;
         }
         g_attached = true;
