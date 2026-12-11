@@ -1,3 +1,11 @@
 main.cpp
-main.cpp(209): error C2061: syntax error: identifier 'PCLIENT_ID'
-main.cpp(216): error C2197: 'NTSTATUS (__cdecl *)(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES)': too many arguments for call
+main.cpp(4): warning C4005: 'WIN32_LEAN_AND_MEAN': macro redefinition
+main.cpp(4): note: 'WIN32_LEAN_AND_MEAN' previously declared on the command line
+main.cpp(652): error C2664: 'void Text(HDC,int,int,COLORREF,const wchar_t *)': cannot convert argument 5 from 'char [320]' to 'const wchar_t *'
+main.cpp(652): note: Types pointed to are unrelated; conversion requires reinterpret_cast, C-style cast or parenthesized function-style cast
+main.cpp(501): note: see declaration of 'Text'
+main.cpp(652): note: while trying to match the argument list '(HDC, int, int, DWORD, char [320])'
+main.cpp(689): error C2664: 'void Text(HDC,int,int,COLORREF,const wchar_t *)': cannot convert argument 5 from 'char [320]' to 'const wchar_t *'
+main.cpp(689): note: Types pointed to are unrelated; conversion requires reinterpret_cast, C-style cast or parenthesized function-style cast
+main.cpp(501): note: see declaration of 'Text'
+main.cpp(689): note: while trying to match the argument list '(HDC, int, int, DWORD, char [320])'
