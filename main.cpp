@@ -129,6 +129,7 @@ namespace mem {
 inline HANDLE    hProc = nullptr;
 inline DWORD     pid   = 0;
 inline uintptr_t base  = 0;
+inline bool      wow   = false;
 inline char      diag[260] = "scanning";
 inline char      scanBuf[260] = "";
 
@@ -159,7 +160,6 @@ inline void Note(const wchar_t* name) {
     }
 }
 
-// ---- find the game window ----
 struct WinHit { DWORD pid = 0; HWND wnd = nullptr; };
 
 inline BOOL CALLBACK EnumWinProc(HWND h, LPARAM param) {
@@ -187,7 +187,6 @@ inline BOOL CALLBACK EnumWinProc(HWND h, LPARAM param) {
     return FALSE;
 }
 
-// ---- module lookup: three independent ways ----
 inline uintptr_t FindModulePsapi(HANDLE h) {
     HMODULE mods[1024]{};
     DWORD needed = 0;
@@ -219,6 +218,50 @@ inline uintptr_t FindModuleToolhelp(DWORD p) {
     }
     CloseHandle(s);
     return found;
+}
+
+// 32-bit target: read the WOW64 PEB and walk the 32-bit loader list
+inline uintptr_t FindModuleWow64(HANDLE h) {
+    using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    if (!NtQIP) return 0;
+
+    ULONG_PTR peb32 = 0;
+    if (NtQIP(h, 26, &peb32, sizeof(peb32), nullptr) < 0) return 0;
+    if (!peb32) return 0;
+
+    uint32_t ldr = 0;
+    if (!ReadProcessMemory(h, (void*)(peb32 + 0x0C), &ldr, sizeof(ldr), nullptr)) return 0;
+    if (!ldr) return 0;
+
+    uint32_t headAddr = ldr + 0x14;
+    uint32_t link = 0;
+    if (!ReadProcessMemory(h, (void*)headAddr, &link, sizeof(link), nullptr)) return 0;
+
+    for (int i = 0; i < 512 && link && link != headAddr; ++i) {
+        uint32_t next = 0;
+        if (!ReadProcessMemory(h, (void*)link, &next, sizeof(next), nullptr)) break;
+
+        uint32_t entry = link - 0x08;
+        uint32_t dllBase = 0;
+        USHORT   nameLen = 0;
+        uint32_t nameBuf = 0;
+
+        bool ok = ReadProcessMemory(h, (void*)(entry + 0x18), &dllBase, sizeof(dllBase), nullptr) &&
+                  ReadProcessMemory(h, (void*)(entry + 0x2C), &nameLen, sizeof(nameLen), nullptr) &&
+                  ReadProcessMemory(h, (void*)(entry + 0x30), &nameBuf, sizeof(nameBuf), nullptr);
+
+        if (ok && nameLen && nameLen < 0x200 && nameBuf) {
+            wchar_t buf[256]{};
+            size_t  chars = nameLen / sizeof(wchar_t);
+            if (chars > 255) chars = 255;
+            if (ReadProcessMemory(h, (void*)nameBuf, buf, chars * sizeof(wchar_t), nullptr)) {
+                if (MatchModule(buf)) return dllBase;
+            }
+        }
+        link = next;
+    }
+    return 0;
 }
 
 inline uintptr_t FindModulePeb(HANDLE h) {
@@ -271,33 +314,59 @@ inline void Detach() {
     if (hProc) { CloseHandle(hProc); hProc = nullptr; }
     pid = 0;
     base = 0;
+    wow = false;
 }
 
 inline bool TryPid(DWORD target, const char* via) {
     HANDLE h = nullptr;
-    DWORD err = 0;
+    int mask = -1;
+    DWORD openErr = 0;
     const DWORD masks[] = {
         PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
         PROCESS_VM_READ,
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION
     };
-    for (DWORD m : masks) {
-        h = OpenProcess(m, FALSE, target);
-        if (h) break;
-        err = GetLastError();
+    for (int i = 0; i < 4; ++i) {
+        h = OpenProcess(masks[i], FALSE, target);
+        if (h) { mask = i; break; }
+        openErr = GetLastError();
     }
     if (!h) {
-        sprintf_s(diag, sizeof(diag), "%s pid %lu open err %lu", via, target, err);
+        sprintf_s(diag, sizeof(diag), "%s pid %lu open err %lu", via, target, openErr);
         return false;
+    }
+
+    BOOL isWow = FALSE;
+    IsWow64Process(h, &isWow);
+    wow = isWow != FALSE;
+
+    DWORD enumErr = 0;
+    int   modCount = 0;
+    {
+        HMODULE probe[512]{};
+        DWORD needed = 0;
+        if (EnumProcessModulesEx(h, probe, sizeof(probe), &needed, LIST_MODULES_ALL))
+            modCount = (int)(needed / sizeof(HMODULE));
+        else
+            enumErr = GetLastError();
+    }
+
+    DWORD thErr = 0;
+    {
+        HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, target);
+        if (s == INVALID_HANDLE_VALUE) thErr = GetLastError();
+        else CloseHandle(s);
     }
 
     uintptr_t b = FindModulePsapi(h);
     if (!b) b = FindModuleToolhelp(target);
+    if (!b && wow) b = FindModuleWow64(h);
     if (!b) b = FindModulePeb(h);
 
     if (!b) {
-        sprintf_s(diag, sizeof(diag), "%s pid %lu no module", via, target);
+        sprintf_s(diag, sizeof(diag), "%s pid %lu m%d e%lu n%d t%lu w%d",
+                  via, target, mask, enumErr, modCount, thErr, (int)wow);
         CloseHandle(h);
         return false;
     }
@@ -305,7 +374,7 @@ inline bool TryPid(DWORD target, const char* via) {
     hProc = h;
     pid   = target;
     base  = b;
-    strcpy_s(diag, "ok");
+    sprintf_s(diag, sizeof(diag), "ok w%d", (int)wow);
     return true;
 }
 
@@ -313,18 +382,13 @@ inline bool Attach() {
     if (hProc && Alive()) return true;
     Detach();
 
-    // 1. by window title / class
     WinHit hit;
     EnumWindows(EnumWinProc, (LPARAM)&hit);
-    if (hit.pid && TryPid(hit.pid, "win")) return true;
     if (hit.pid) {
-        static DWORD lastW = 0;
-        DWORD now = GetTickCount();
-        if (!lastW || now - lastW > 4000) lastW = now;
-        return false;
+        TryPid(hit.pid, "win");
+        return hProc != nullptr;
     }
 
-    // 2. full scan
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) { strcpy_s(diag, "no snapshot"); return false; }
 
@@ -342,15 +406,21 @@ inline bool Attach() {
         ++opened;
         if (opened <= 10) Note(pe.szExeFile);
 
+        BOOL isWow = FALSE;
+        IsWow64Process(h, &isWow);
+
         uintptr_t b = FindModulePsapi(h);
         if (!b) b = FindModuleToolhelp(pe.th32ProcessID);
+        if (!b && isWow) b = FindModuleWow64(h);
         if (!b) b = FindModulePeb(h);
+
         if (b) {
             hProc = h;
             pid   = pe.th32ProcessID;
             base  = b;
+            wow   = isWow != FALSE;
             CloseHandle(snap);
-            strcpy_s(diag, "ok");
+            strcpy_s(diag, "ok scan");
             return true;
         }
         CloseHandle(h);
@@ -378,8 +448,12 @@ template <typename T>
 inline bool Read(uintptr_t addr, T& out) { return ReadBuf(addr, &out, sizeof(T)); }
 
 inline uintptr_t Ptr(uintptr_t addr) {
-    uintptr_t p = 0;
-    return Read(addr, p) ? p : 0;
+    if (wow) {
+        uint32_t v = 0;
+        return Read(addr, v) ? (uintptr_t)v : 0;
+    }
+    uintptr_t v = 0;
+    return Read(addr, v) ? v : 0;
 }
 
 struct Vec3 { float x, y, z; };
@@ -389,9 +463,9 @@ inline bool ReadVec3(uintptr_t addr, Vec3& v) { return Read(addr, v); }
 inline std::string ReadStr(uintptr_t addr, size_t max = 40) {
     std::string out;
     int len = 0;
-    if (!Read(addr + 0x10, len)) return out;
+    if (!Read(addr + (wow ? 0x08 : 0x10), len)) return out;
     if (len <= 0 || len > 128) return out;
-    uintptr_t chars = addr + 0x14;
+    uintptr_t chars = addr + (wow ? 0x0C : 0x14);
     if (!Plausible(chars)) return out;
     if ((size_t)len > max) len = (int)max;
 
