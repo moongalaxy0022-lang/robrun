@@ -220,7 +220,6 @@ inline uintptr_t FindModuleToolhelp(DWORD p) {
     return found;
 }
 
-// 32-bit target: read the WOW64 PEB and walk the 32-bit loader list
 inline uintptr_t FindModuleWow64(HANDLE h) {
     using NtQIP_t = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
@@ -318,46 +317,62 @@ inline void Detach() {
 }
 
 inline bool TryPid(DWORD target, const char* via) {
+    using NtOpen_t = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, void*);
+    using NtQIP_t  = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
     HANDLE h = nullptr;
-    int mask = -1;
     DWORD openErr = 0;
+
     const DWORD masks[] = {
         PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
         PROCESS_VM_READ,
         PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4 && !h; ++i) {
         h = OpenProcess(masks[i], FALSE, target);
-        if (h) { mask = i; break; }
-        openErr = GetLastError();
+        if (!h) openErr = GetLastError();
     }
+
+    NTSTATUS ntOpen = 0;
     if (!h) {
-        sprintf_s(diag, sizeof(diag), "%s pid %lu open err %lu", via, target, openErr);
+        auto NtOpen = (NtOpen_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenProcess");
+        if (NtOpen) {
+            struct { HANDLE p, t; } cid{ (HANDLE)(uintptr_t)target, nullptr };
+            OBJECT_ATTRIBUTES oa{ sizeof(oa) };
+            ntOpen = NtOpen(&h, PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, &oa, &cid);
+            if (ntOpen < 0) h = nullptr;
+        }
+    }
+
+    if (!h) {
+        sprintf_s(diag, sizeof(diag), "%s pid %lu open %lu nt %08lX",
+                  via, target, openErr, (unsigned long)ntOpen);
         return false;
+    }
+
+    // probe: can we read the PEB at all?
+    auto NtQIP = (NtQIP_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    NTSTATUS st = -1;
+    ULONG_PTR peb = 0;
+    DWORD readErr = 0;
+    uint64_t probe = 0;
+
+    if (NtQIP) {
+        PROCESS_BASIC_INFORMATION pbi{};
+        st = NtQIP(h, 0, &pbi, sizeof(pbi), nullptr);
+        if (st >= 0) peb = (ULONG_PTR)pbi.PebBaseAddress;
+    }
+    if (peb && Plausible(peb)) {
+        if (!ReadProcessMemory(h, (void*)peb, &probe, sizeof(probe), nullptr))
+            readErr = GetLastError();
+    } else {
+        readErr = 1;
     }
 
     BOOL isWow = FALSE;
     IsWow64Process(h, &isWow);
     wow = isWow != FALSE;
-
-    DWORD enumErr = 0;
-    int   modCount = 0;
-    {
-        HMODULE probe[512]{};
-        DWORD needed = 0;
-        if (EnumProcessModulesEx(h, probe, sizeof(probe), &needed, LIST_MODULES_ALL))
-            modCount = (int)(needed / sizeof(HMODULE));
-        else
-            enumErr = GetLastError();
-    }
-
-    DWORD thErr = 0;
-    {
-        HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, target);
-        if (s == INVALID_HANDLE_VALUE) thErr = GetLastError();
-        else CloseHandle(s);
-    }
 
     uintptr_t b = FindModulePsapi(h);
     if (!b) b = FindModuleToolhelp(target);
@@ -365,8 +380,8 @@ inline bool TryPid(DWORD target, const char* via) {
     if (!b) b = FindModulePeb(h);
 
     if (!b) {
-        sprintf_s(diag, sizeof(diag), "%s pid %lu m%d e%lu n%d t%lu w%d",
-                  via, target, mask, enumErr, modCount, thErr, (int)wow);
+        sprintf_s(diag, sizeof(diag), "%s pid %lu st%08lX peb%llX rd%lu w%d",
+                  via, target, (unsigned long)st, (unsigned long long)peb, readErr, (int)wow);
         CloseHandle(h);
         return false;
     }
@@ -406,19 +421,14 @@ inline bool Attach() {
         ++opened;
         if (opened <= 10) Note(pe.szExeFile);
 
-        BOOL isWow = FALSE;
-        IsWow64Process(h, &isWow);
-
         uintptr_t b = FindModulePsapi(h);
         if (!b) b = FindModuleToolhelp(pe.th32ProcessID);
-        if (!b && isWow) b = FindModuleWow64(h);
         if (!b) b = FindModulePeb(h);
 
         if (b) {
             hProc = h;
             pid   = pe.th32ProcessID;
             base  = b;
-            wow   = isWow != FALSE;
             CloseHandle(snap);
             strcpy_s(diag, "ok scan");
             return true;
