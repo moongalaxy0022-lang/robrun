@@ -159,6 +159,35 @@ inline void Note(const wchar_t* name) {
     }
 }
 
+// ---- find the game window ----
+struct WinHit { DWORD pid = 0; HWND wnd = nullptr; };
+
+inline BOOL CALLBACK EnumWinProc(HWND h, LPARAM param) {
+    if (!IsWindowVisible(h)) return TRUE;
+
+    wchar_t title[256]{};
+    GetWindowTextW(h, title, 256);
+    wchar_t cls[128]{};
+    GetClassNameW(h, cls, 128);
+
+    char low[256]{};
+    for (int i = 0; i < 255 && title[i]; ++i) low[i] = (char)towlower(title[i]);
+
+    bool hit = strstr(low, "rob run") || strstr(low, "robrun") ||
+               !_wcsicmp(cls, L"UnityWndClass");
+    if (!hit) return TRUE;
+
+    DWORD p = 0;
+    GetWindowThreadProcessId(h, &p);
+    if (!p || p == GetCurrentProcessId()) return TRUE;
+
+    auto* out = (WinHit*)param;
+    out->pid = p;
+    out->wnd = h;
+    return FALSE;
+}
+
+// ---- module lookup: three independent ways ----
 inline uintptr_t FindModulePsapi(HANDLE h) {
     HMODULE mods[1024]{};
     DWORD needed = 0;
@@ -174,6 +203,22 @@ inline uintptr_t FindModulePsapi(HANDLE h) {
         if (MatchModule(name)) return (uintptr_t)mods[i];
     }
     return 0;
+}
+
+inline uintptr_t FindModuleToolhelp(DWORD p) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, p);
+    if (s == INVALID_HANDLE_VALUE) return 0;
+
+    MODULEENTRY32W me{ sizeof(me) };
+    uintptr_t found = 0;
+    for (BOOL ok = Module32FirstW(s, &me); ok; ok = Module32NextW(s, &me)) {
+        if (MatchModule(me.szModule) || MatchModule(me.szExePath)) {
+            found = (uintptr_t)me.modBaseAddr;
+            break;
+        }
+    }
+    CloseHandle(s);
+    return found;
 }
 
 inline uintptr_t FindModulePeb(HANDLE h) {
@@ -228,14 +273,61 @@ inline void Detach() {
     base = 0;
 }
 
+inline bool TryPid(DWORD target, const char* via) {
+    HANDLE h = nullptr;
+    DWORD err = 0;
+    const DWORD masks[] = {
+        PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+        PROCESS_VM_READ,
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION
+    };
+    for (DWORD m : masks) {
+        h = OpenProcess(m, FALSE, target);
+        if (h) break;
+        err = GetLastError();
+    }
+    if (!h) {
+        sprintf_s(diag, sizeof(diag), "%s pid %lu open err %lu", via, target, err);
+        return false;
+    }
+
+    uintptr_t b = FindModulePsapi(h);
+    if (!b) b = FindModuleToolhelp(target);
+    if (!b) b = FindModulePeb(h);
+
+    if (!b) {
+        sprintf_s(diag, sizeof(diag), "%s pid %lu no module", via, target);
+        CloseHandle(h);
+        return false;
+    }
+
+    hProc = h;
+    pid   = target;
+    base  = b;
+    strcpy_s(diag, "ok");
+    return true;
+}
+
 inline bool Attach() {
     if (hProc && Alive()) return true;
     Detach();
 
+    // 1. by window title / class
+    WinHit hit;
+    EnumWindows(EnumWinProc, (LPARAM)&hit);
+    if (hit.pid && TryPid(hit.pid, "win")) return true;
+    if (hit.pid) {
+        static DWORD lastW = 0;
+        DWORD now = GetTickCount();
+        if (!lastW || now - lastW > 4000) lastW = now;
+        return false;
+    }
+
+    // 2. full scan
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) { strcpy_s(diag, "no snapshot"); return false; }
 
-    const DWORD access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
     PROCESSENTRY32W pe{ sizeof(pe) };
     int scanned = 0, opened = 0;
     scanBuf[0] = 0;
@@ -244,16 +336,14 @@ inline bool Attach() {
         if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4) continue;
         if (++scanned > 500) break;
 
-        HANDLE h = OpenProcess(access, FALSE, pe.th32ProcessID);
-        if (!h) h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
-                                FALSE, pe.th32ProcessID);
-        if (!h) h = OpenProcess(PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+        HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+                               FALSE, pe.th32ProcessID);
         if (!h) continue;
-
         ++opened;
         if (opened <= 10) Note(pe.szExeFile);
 
         uintptr_t b = FindModulePsapi(h);
+        if (!b) b = FindModuleToolhelp(pe.th32ProcessID);
         if (!b) b = FindModulePeb(h);
         if (b) {
             hProc = h;
@@ -272,7 +362,7 @@ inline bool Attach() {
     if (!last || now - last > 4000) {
         last = now;
         char tmp[300]{};
-        sprintf_s(tmp, sizeof(tmp), "no gam %d/%d [%s]", opened, scanned, scanBuf);
+        sprintf_s(tmp, sizeof(tmp), "no win %d/%d [%s]", opened, scanned, scanBuf);
         strcpy_s(diag, tmp);
     }
     return false;
