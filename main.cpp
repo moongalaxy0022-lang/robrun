@@ -205,6 +205,23 @@ static DWORD FindGamePid() {
 }
 
 // ------------------------------------------------------------
+static bool Verify(HANDLE h) {
+    if (!g_NtQIP || !h) return false;
+    struct { void* r1; uint64_t peb; void* r2; void* r3; void* r4; void* r5; } pbi{};
+    ULONG rl = 0;
+    if (g_NtQIP(h, 0, &pbi, sizeof(pbi), &rl) < 0 || !pbi.peb) return false;
+    BYTE b[8]{};
+    SIZE_T n = 0;
+    return ReadProcessMemory(h, (LPCVOID)pbi.peb, b, 8, &n) && n == 8;
+}
+
+static int QueryProt(HANDLE h) {
+    if (!g_NtQIP || !h) return -1;
+    ULONG prot = 0, rl = 0;
+    if (g_NtQIP(h, 61, &prot, 4, &rl) < 0) return -1;
+    return (int)((prot >> 8) & 0xFF);
+}
+
 static bool OpenProc(DWORD pid, char* errs, size_t en) {
     const DWORD masks[] = {
         PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
@@ -212,33 +229,35 @@ static bool OpenProc(DWORD pid, char* errs, size_t en) {
         PROCESS_VM_READ,
         PROCESS_QUERY_LIMITED_INFORMATION
     };
-    char tmp[128]{};
+    char tmp[260]{};
+    HANDLE fallback = nullptr;
+
     for (DWORD m : masks) {
-        HANDLE h = nullptr;
-        ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
-        NTSTATUS st = g_NtOpenProcess(&h, m, nullptr, &cid);
-        if (st >= 0 && h) {
-            if (m & PROCESS_VM_READ) {
-                uint64_t peb = 0; ULONG rl = 0;
-                struct { void* r1; uint64_t peb; void* r2; void* r3; void* r4; void* r5; } pbi{};
-                if (g_NtQIP(h, 0, &pbi, sizeof(pbi), &rl) >= 0 && pbi.peb) {
-                    BYTE b[8]{};
-                    SIZE_T n = 0;
-                    if (ReadProcessMemory(h, (LPCVOID)pbi.peb, b, 8, &n) && n == 8) {
-                        g_hProc = h;
-                        return true;
-                    }
-                }
-            }
-            if (!g_hProc) { g_hProc = h; }
-            else CloseHandle(h);
+        HANDLE h = OpenProcess(m, FALSE, pid);
+        char s[48]{};
+        if (h) {
+            sprintf_s(s, "K%lX:ok ", m);
+            strncat_s(tmp, s, _TRUNCATE);
+            if (Verify(h)) { if (fallback) CloseHandle(fallback); g_hProc = h; strncat_s(errs, en, tmp, _TRUNCATE); return true; }
+            if (!fallback) fallback = h; else CloseHandle(h);
         } else {
-            char s[40]{};
-            sprintf_s(s, "0x%lX:%ld ", m, GetLastError());
+            sprintf_s(s, "K%lX:%ld ", m, GetLastError());
             strncat_s(tmp, s, _TRUNCATE);
         }
+
+        OBJECT_ATTRIBUTES oa{ sizeof(oa) };
+        ClientId cid{ (HANDLE)(uintptr_t)pid, nullptr };
+        HANDLE hn = nullptr;
+        NTSTATUS st = g_NtOpenProcess(&hn, m, &oa, &cid);
+        sprintf_s(s, "N%lX:%08lX ", m, (unsigned long)st);
+        strncat_s(tmp, s, _TRUNCATE);
+        if (st >= 0 && hn) {
+            if (Verify(hn)) { if (fallback) CloseHandle(fallback); g_hProc = hn; strncat_s(errs, en, tmp, _TRUNCATE); return true; }
+            if (!fallback) fallback = hn; else CloseHandle(hn);
+        }
     }
-    if (tmp[0]) strncpy_s(errs, en, tmp, _TRUNCATE);
+    if (fallback) g_hProc = fallback;
+    strncat_s(errs, en, tmp, _TRUNCATE);
     return g_hProc != nullptr;
 }
 
@@ -246,17 +265,23 @@ static bool OpenProc(DWORD pid, char* errs, size_t en) {
 struct SHTE { USHORT pid; USHORT bt; UCHAR type; UCHAR attr; USHORT handle; void* obj; ULONG access; };
 struct SHI  { ULONG count; SHTE h[1]; };
 
+static HANDLE OpenOwner(USHORT opid) {
+    const DWORD ms[] = { PROCESS_DUP_HANDLE, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION };
+    for (DWORD m : ms) { HANDLE o = OpenProcess(m, FALSE, opid); if (o) return o; }
+    return nullptr;
+}
+
 static bool StealHandle(DWORD pid, char* why, size_t wn) {
     if (!g_NtQSI) { strncpy_s(why, wn, "no qsi", _TRUNCATE); return false; }
     ULONG sz = 1 << 20;
     std::vector<BYTE> buf;
     NTSTATUS st = 0;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 10; ++i) {
         buf.resize(sz);
         ULONG need = 0;
         st = g_NtQSI(16, buf.data(), sz, &need);
         if (st == 0) break;
-        sz = need + 0x10000;
+        sz = need + 0x20000;
     }
     if (st != 0) { strncpy_s(why, wn, "qsi fail", _TRUNCATE); return false; }
 
@@ -266,33 +291,31 @@ static bool StealHandle(DWORD pid, char* why, size_t wn) {
         if (si->h[i].pid == (USHORT)GetCurrentProcessId()) { procType = si->h[i].type; break; }
     if (procType == 0xFF) { strncpy_s(why, wn, "no type", _TRUNCATE); return false; }
 
-    int tries = 0;
-    for (ULONG i = 0; i < si->count && tries < 24; ++i) {
+    int found = 0, owners = 0, dups = 0;
+    for (ULONG i = 0; i < si->count && found < 400; ++i) {
         SHTE& e = si->h[i];
         if (e.pid != (USHORT)pid || e.type != procType) continue;
-        HANDLE owner = OpenProcess(PROCESS_DUP_HANDLE, FALSE, e.pid);
+        ++found;
+        HANDLE owner = OpenOwner(e.pid);
         if (!owner) continue;
+        ++owners;
         HANDLE dup = nullptr;
         if (DuplicateHandle(owner, (HANDLE)(uintptr_t)e.handle, GetCurrentProcess(), &dup,
                             0, FALSE, DUPLICATE_SAME_ACCESS) && dup) {
-            uint64_t peb = 0; ULONG rl = 0;
-            struct { void* r1; uint64_t peb; void* r2; void* r3; void* r4; void* r5; } pbi{};
-            if (g_NtQIP(dup, 0, &pbi, sizeof(pbi), &rl) >= 0 && pbi.peb) {
-                BYTE b[8]{};
-                SIZE_T n = 0;
-                if (ReadProcessMemory(dup, (LPCVOID)pbi.peb, b, 8, &n) && n == 8) {
-                    if (g_hProc) CloseHandle(g_hProc);
-                    g_hProc = dup;
-                    CloseHandle(owner);
-                    return true;
-                }
+            ++dups;
+            if (Verify(dup)) {
+                if (g_hProc) CloseHandle(g_hProc);
+                g_hProc = dup;
+                CloseHandle(owner);
+                return true;
             }
             CloseHandle(dup);
         }
         CloseHandle(owner);
-        ++tries;
     }
-    strncpy_s(why, wn, "dup none", _TRUNCATE);
+    char b[64]{};
+    sprintf_s(b, "f%d o%d d%d", found, owners, dups);
+    strncpy_s(why, wn, b, _TRUNCATE);
     return false;
 }
 
@@ -358,18 +381,20 @@ static bool Attach() {
     if (!pid) { Diag("no window"); return false; }
     g_pid = pid;
 
-    char errs[160]{};
+    char errs[260]{};
     if (!OpenProc(pid, errs, sizeof errs)) {
         char why[64]{};
-        if (StealHandle(pid, why, sizeof why)) Diag("pid %lu stolen", pid);
-        else { Diag("pid %lu open[%s] steal[%s]", pid, errs, why); return false; }
+        StealHandle(pid, why, sizeof why);
+        int p = QueryProt(g_hProc);
+        Diag("pid %lu adm%d ppl%d [%s][%s]", pid, IsAdmin() ? 1 : 0, p, errs, why);
+        if (!g_hProc) return false;
     }
     if (!g_hProc) { Diag("pid %lu no handle", pid); return false; }
 
     uint64_t b = ModPeb();
     if (!b) b = ModPsapi();
     if (!b) b = ModTlhelp(pid);
-    if (!b) { Diag("pid %lu no module adm%d", pid, IsAdmin() ? 1 : 0); return false; }
+    if (!b) { Diag("pid %lu no mod adm%d", pid, IsAdmin() ? 1 : 0); return false; }
     g_mod = b;
     Diag("ok pid %lu mod %llX", pid, (unsigned long long)b);
     return true;
@@ -791,7 +816,7 @@ static void AttachThread() {
     while (g_run) {
         if (!g_alive) {
             if (Attach()) g_alive = true;
-            else Sleep(1500);
+            else Sleep(2000);
         } else {
             DWORD code = 0;
             if (!GetExitCodeProcess(g_hProc, &code) || code != STILL_ACTIVE) {
