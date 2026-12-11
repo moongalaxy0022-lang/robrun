@@ -1,7 +1,9 @@
 // ============================================================
 //  ROB RUN - external overlay  (single file)
 // ============================================================
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <windowsx.h>
@@ -22,7 +24,6 @@
 #include <cstdlib>
 #include <iterator>
 #include <algorithm>
-#include <thread>
 
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "psapi.lib")
@@ -503,6 +504,12 @@ static void Text(HDC dc, int x, int y, COLORREF col, const wchar_t* s) {
     TextOutW(dc, x, y, s, (int)wcslen(s));
 }
 
+static void TextA(HDC dc, int x, int y, COLORREF col, const char* s) {
+    wchar_t w[320]{};
+    MultiByteToWideChar(CP_ACP, 0, s, -1, w, 320);
+    Text(dc, x, y, col, w);
+}
+
 static void Panel(HDC dc, int x, int y, int w, int h) {
     RECT r{ x, y, x + w, y + h };
     FillRect(dc, &r, g_panel);
@@ -649,7 +656,7 @@ static void DrawEsp(HDC dc, const Cam& cam) {
     Text(mdc, g_px + 10, py + 8, RGB(88, 140, 255), L"ROBRUN");
     {
         std::lock_guard<std::mutex> l(g_diagMx);
-        Text(mdc, g_px + 70, py + 9, RGB(150, 150, 150), g_diagPub);
+        TextA(mdc, g_px + 70, py + 9, RGB(150, 150, 150), g_diagPub);
     }
 
     int ty = py + 48;
@@ -686,7 +693,7 @@ static void DrawEsp(HDC dc, const Cam& cam) {
 
     {
         std::lock_guard<std::mutex> l(g_diagMx);
-        Text(mdc, g_px + 14, ry + 268, RGB(140, 140, 140), g_diagPub);
+        TextA(mdc, g_px + 14, ry + 268, RGB(140, 140, 140), g_diagPub);
     }
 
     SelectObject(mdc, of);
