@@ -28,6 +28,7 @@
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 // ------------------------------------------------------------
 typedef LONG NTSTATUS;
