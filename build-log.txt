@@ -1,5 +1,6 @@
 main.cpp
-main.obj : error LNK2019: unresolved external symbol __imp_AllocateAndInitializeSid referenced in function "bool __cdecl IsAdmin(void)" (?IsAdmin@@YA_NXZ)
-main.obj : error LNK2019: unresolved external symbol __imp_CheckTokenMembership referenced in function "bool __cdecl IsAdmin(void)" (?IsAdmin@@YA_NXZ)
-main.obj : error LNK2019: unresolved external symbol __imp_FreeSid referenced in function "bool __cdecl IsAdmin(void)" (?IsAdmin@@YA_NXZ)
-out\RobRun.exe : fatal error LNK1120: 3 unresolved externals
+main.cpp(248): error C2065: 'OBJECT_ATTRIBUTES': undeclared identifier
+main.cpp(248): error C2146: syntax error: missing ';' before identifier 'oa'
+main.cpp(248): error C2065: 'oa': undeclared identifier
+main.cpp(248): error C2065: 'oa': undeclared identifier
+main.cpp(251): error C2065: 'oa': undeclared identifier
